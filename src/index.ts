@@ -143,12 +143,18 @@ app.get("/spotify/callback", async (context) => {
     }
   );
   if (!objectResponse.ok) {
-    return spotifyResult(
-      declined ? "Spotify 授权已取消" : "Spotify 授权未完成",
-      "请回到手表刷新二维码后重试。",
-      false,
-      objectResponse.status
-    );
+    // Show only stable diagnostic labels, never OAuth parameters or response bodies.
+    const status = objectResponse.status;
+    if (declined && status === 400) {
+      return spotifyResult("Spotify 授权已取消", "如需登录，请重新扫码。", false, status);
+    }
+    const message = status === 502 ?
+      "L502 · 旧版登录换取令牌失败，并非二维码超时。请用支持 PKCE 的手表版本重新扫码。" :
+      status === 403 ? "C403 · 登录请求不匹配。请关闭旧页面，仅在最新扫码页点击一次登录。" :
+      status === 409 ? "C409 · 本次请求已在处理或已提交，请先查看手表，不要重复登录。" :
+      status === 410 ? "C410 · 本次配对已过期或已领取，请先查看手表的登录状态。" :
+      "C500 · 配对服务未能处理本次请求，请稍后重试。";
+    return spotifyResult("Spotify 授权未完成", message, false, status);
   }
 
   const { pkce } = await objectResponse.json<{ pkce: boolean }>();

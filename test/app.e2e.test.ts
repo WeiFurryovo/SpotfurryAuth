@@ -192,6 +192,41 @@ describe("SpotfurryAuth routes", () => {
     expect(statusPayload).not.toHaveProperty("refreshToken");
   });
 
+  it("sends one legacy exchange on the pinned Workers runtime without following redirects", async () => {
+    const env = createTestEnv({ SPOTIFY_CLIENT_ID: "watch-client", SPOTIFY_CLIENT_SECRET: "test-only" });
+    const legacy = await startWatch(env, "legacy");
+    const state = await loginState(legacy.loginPath, env);
+    let outbound = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      // Node accepts redirect:error, but the 2026-04-24 Worker rejects it before sending.
+      if (init.redirect === "error") throw new TypeError("Invalid redirect value");
+      outbound++;
+      expect(init.redirect).toBe("manual");
+      return Response.json({ access_token: "sample-access", expires_in: 3600 });
+    }));
+    const callback = await fetchApp(`/spotify/callback?state=${state}&code=test-code`, env);
+    const poll = await readJson(await fetchApp(legacy.statusPath, env, legacy.auth));
+    expect([callback.status, poll.status, outbound]).toEqual([200, "authorized", 1]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a redirect even if its body looks like a successful token response", async () => {
+    const env = createTestEnv({ SPOTIFY_CLIENT_ID: "watch-client", SPOTIFY_CLIENT_SECRET: "test-only" });
+    const legacy = await startWatch(env, "legacy");
+    const state = await loginState(legacy.loginPath, env);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ access_token: "not-a-grant" }, {
+      status: 307, headers: { location: "https://example.invalid/never-follow" }
+    })));
+    const callback = await fetchApp(`/spotify/callback?state=${state}&code=test-code`, env);
+    expect(callback.status).toBe(502);
+    const html = await callback.text();
+    expect(html).toContain("L502");
+    expect(html).not.toMatch(/test-code|not-a-grant|never-follow|test-only/u);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await readJson(await fetchApp(legacy.statusPath, env, legacy.auth)))
+      .toEqual({ status: "failed", error: "L502" });
+  });
+
   it("reports client and scope readiness separately without disclosing configuration", async () => {
     const env = createTestEnv({ SPOTIFY_CLIENT_ID: " ", SPOTIFY_SCOPES: "user-library-read" });
     const health = async () => readJson(await fetchApp("/api/health", env));
@@ -420,6 +455,20 @@ describe("SpotfurryAuth routes", () => {
     expect(await readJson(await fetchApp(legacy.statusPath, env, legacy.auth))).toEqual({ status: "expired" });
   });
 
+  it("never recreates an expired session on a late transport failure", async () => {
+    const env = createTestEnv({ SPOTIFY_CLIENT_ID: "test-client", SPOTIFY_CLIENT_SECRET: "test-only" });
+    const watch = await startWatch(env, "legacy");
+    const state = await loginState(watch.loginPath, env);
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      vi.spyOn(Date, "now").mockReturnValue(watch.start.expiresAt);
+      throw new TypeError("sensitive transport error");
+    }));
+    const result = await fetchApp(`/spotify/callback?state=${state}&code=test-only`, env);
+    expect(result.status).toBe(410);
+    expect(await result.text()).toContain("C410");
+    expect(await readJson(await fetchApp(watch.statusPath, env, watch.auth))).toEqual({ status: "expired" });
+  });
+
   it("claims legacy state before exchange and never echoes upstream errors", async () => {
     const env = createTestEnv({ SPOTIFY_CLIENT_ID: "watch-client", SPOTIFY_CLIENT_SECRET: "fake-secret" });
     const legacy = await startWatch(env, "legacy");
@@ -435,8 +484,17 @@ describe("SpotfurryAuth routes", () => {
     response.resolve(Response.json({ error: "hidden-error", error_description: "hidden-code fake-secret" }, { status: 400 }));
     const result = await first;
     expect(result.status).toBe(502);
-    expect(await result.text()).not.toMatch(/hidden-error|hidden-code|fake-secret/u);
+    const message = await result.text();
+    expect(message).toContain("L502");
+    expect(message).not.toMatch(/hidden-error|hidden-code|fake-secret/u);
+    expect((await fetchApp(legacy.statusPath, env)).status).toBe(401);
+    for (let i = 0; i < 2; i++) {
+      expect(await readJson(await fetchApp(legacy.statusPath, env, legacy.auth)))
+        .toEqual({ status: "failed", error: "L502" });
+    }
+    expect((await fetchApp(path, env)).status).toBe(409);
     expect(fetch).toHaveBeenCalledTimes(1);
+    vi.spyOn(Date, "now").mockReturnValue(legacy.start.expiresAt);
     expect(await readJson(await fetchApp(legacy.statusPath, env, legacy.auth))).toEqual({ status: "expired" });
   });
 

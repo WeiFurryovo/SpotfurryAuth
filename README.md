@@ -249,6 +249,10 @@ POST /api/spotify/pairing/start
 
 仅当创建请求没有 `X-Spotfurry-PKCE` 头时走旧版流程，响应不含 `pkce` 字段。手机扫码授权后，Worker 在服务端交换 token，不会把 `SPOTIFY_CLIENT_SECRET` 下发给手表或浏览器。
 
+旧版兑换令牌时使用 `redirect: "manual"`，拒绝所有非 2xx 响应，不跟随跳转。当前项目固定的兼容日期 `2026-04-24` 未启用 `fetch_redirect_error`，不能直接用 `redirect: "error"`。仅验证登录跳转成功不能证明令牌兑换成功。
+
+手机回调提示 `L502` 表示旧版服务端换取令牌失败。此时通过鉴权的手表轮询会收到 `{"status":"failed","error":"L502"}`，不会重复换取令牌或延长会话；本次配对到期后才返回 `expired`。`C403` 表示请求不匹配，`C409` 表示重复或处理中，`C410` 表示配对已过期或已被领取。排查时只提供这些固定诊断标识，不要发送配对码、二维码或回调链接。
+
 ### 旧版兼容：Spotify 轮询登录状态
 
 ```http

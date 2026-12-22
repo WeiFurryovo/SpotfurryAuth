@@ -112,6 +112,11 @@ export class PairingSessionObject {
       return jsonResponse({ error: "Invalid pairing credentials" }, 403);
     }
 
+    if (record.status === "failed") {
+      // Keep this non-sensitive terminal result until the original expiry. A lost
+      // poll must not turn a failed exchange into a misleading timeout.
+      return jsonResponse({ status: "failed", error: "L502" });
+    }
     if (record.status === "authorized") {
       this.state.storage.kv.delete(SESSION_KEY);
       return record.provider === "spotify" ?
@@ -196,13 +201,11 @@ export class PairingSessionObject {
     // Only legacy sessions may exchange here. Reserve the state before network
     // I/O, then check the live record again so expiry cannot be undone.
     this.save({ ...record, oauth: { ...oauth, exchanging: true } });
-    let payload;
-    try {
-      payload = await exchangeSpotifyCodeForToken({ env: this.env, client: oauth, code });
-    } catch {
-      this.state.storage.kv.delete(SESSION_KEY);
-      return jsonResponse({ error: "Spotify token exchange failed" }, 502);
-    }
+    // Do not delete the session on a transport/provider failure: otherwise the
+    // next watch poll sees an expired QR even if it was created seconds ago.
+    // Discard the actual exception (it may include sensitive response data).
+    const payload = await exchangeSpotifyCodeForToken({ env: this.env, client: oauth, code })
+      .catch(() => undefined);
     const current = this.getActiveRecord();
     if (!current) {
       return jsonResponse({ status: "expired" }, 410);
@@ -213,6 +216,10 @@ export class PairingSessionObject {
       !hashesMatch(digest, current.oauth.stateHash)
     ) {
       return jsonResponse({ error: "Invalid pairing state" }, 409);
+    }
+    if (!payload) {
+      this.save({ ...current, oauth: undefined, status: "failed" });
+      return jsonResponse({ error: "Spotify token exchange failed" }, 502);
     }
     this.save({ ...current, oauth: undefined, status: "authorized", authorizedPayload: payload });
     return jsonResponse({ status: "authorized", pkce: false });

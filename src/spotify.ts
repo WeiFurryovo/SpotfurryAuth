@@ -112,7 +112,9 @@ export async function exchangeSpotifyCodeForToken(params: {
   });
   const response = await fetch(SPOTIFY_TOKEN_ENDPOINT, {
     method: "POST",
-    redirect: "error",
+    // Pinned Workers compatibility rejects "error" before the request is sent.
+    // Do not follow redirects: the !response.ok check below also rejects every 3xx.
+    redirect: "manual",
     headers: {
       authorization: `Basic ${base64Encode(`${clientId}:${clientSecret}`)}`,
       "content-type": "application/x-www-form-urlencoded"

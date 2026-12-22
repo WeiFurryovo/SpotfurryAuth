@@ -31,7 +31,7 @@ export interface PairingSessionRecord {
   code: string;
   phoneSecretHash: string;
   watchSecretHash: string;
-  status: "pending" | "authorized";
+  status: "pending" | "authorized" | "failed";
   createdAt: number;
   expiresAt: number;
   musicUserToken?: string;
