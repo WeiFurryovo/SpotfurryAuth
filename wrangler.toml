@@ -2,8 +2,10 @@ name = "spotfurry-auth"
 main = "src/index.ts"
 compatibility_date = "2026-04-24"
 
-[observability]
+# OAuth callbacks and QR links contain sensitive query parameters.
+[observability.logs]
 enabled = true
+invocation_logs = false
 
 [durable_objects]
 bindings = [

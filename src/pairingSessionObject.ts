@@ -1,13 +1,20 @@
-import { sha256Hex } from "./crypto";
+import { hashesMatch, sha256Hex } from "./crypto";
 import { HttpError, jsonResponse, parseJsonBody, readBearerToken } from "./http";
 import { isExpired } from "./pairing";
+import {
+  exchangeSpotifyCodeForToken,
+  isSpotifyChallenge,
+  isSpotifyOAuthValue,
+  resolveSpotifyRedirectUri
+} from "./spotify";
 import type {
   CompleteOAuthPairingInput,
   CompletePairingInput,
   Env,
   PairingSessionRecord,
+  PreparedSpotifyOAuth,
   PrepareOAuthPairingInput,
-  StartPairingInput
+  StartSessionInput
 } from "./types";
 
 const SESSION_KEY = "session";
@@ -15,10 +22,8 @@ const SESSION_KEY = "session";
 export class PairingSessionObject {
   constructor(
     private readonly state: DurableObjectState,
-    env: Env
-  ) {
-    void env;
-  }
+    private readonly env: Env
+  ) {}
 
   async fetch(request: Request): Promise<Response> {
     try {
@@ -29,7 +34,7 @@ export class PairingSessionObject {
       }
 
       if (request.method === "GET" && url.pathname === "/status") {
-        return await this.status(readBearerToken(request) ?? "");
+        return await this.status(request);
       }
 
       if (request.method === "POST" && url.pathname === "/complete") {
@@ -46,7 +51,7 @@ export class PairingSessionObject {
 
       return jsonResponse({ error: "Not found" }, 404);
     } catch (error) {
-      return this.errorResponse(error);
+      return jsonResponse({ error: "Pairing failed" }, error instanceof HttpError ? error.status : 500);
     }
   }
 
@@ -55,15 +60,19 @@ export class PairingSessionObject {
   }
 
   private async start(request: Request): Promise<Response> {
-    const input = await parseJsonBody<StartPairingInput>(request);
-    const existing = await this.state.storage.get<PairingSessionRecord>(SESSION_KEY);
-
-    if (existing) {
-      return jsonResponse({ error: "Pairing session already exists" }, 409);
+    const input = await parseJsonBody<StartSessionInput>(request);
+    const { provider, codeChallenge } = input;
+    if (
+      (provider !== "spotify" && provider !== "apple-music") ||
+      (codeChallenge !== null && (provider !== "spotify" || !isSpotifyChallenge(codeChallenge)))
+    ) {
+      return jsonResponse({ error: "Invalid pairing mode" }, 400);
     }
 
     const record: PairingSessionRecord = {
       sessionId: input.sessionId,
+      provider,
+      codeChallenge,
       code: input.code,
       phoneSecretHash: await sha256Hex(input.phoneSecret),
       watchSecretHash: await sha256Hex(input.watchSecret),
@@ -72,186 +81,171 @@ export class PairingSessionObject {
       expiresAt: input.expiresAt
     };
 
-    await this.state.storage.put(SESSION_KEY, record);
+    if (this.state.storage.kv.get(SESSION_KEY)) {
+      return jsonResponse({ error: "Pairing session already exists" }, 409);
+    }
+    this.save(record);
     await this.state.storage.setAlarm(input.expiresAt + 60_000);
-
-    return jsonResponse({
-      status: record.status,
-      code: record.code,
-      expiresAt: record.expiresAt
-    });
+    return jsonResponse({ status: record.status, pkce: codeChallenge !== null });
   }
 
-  private async status(watchSecret: string): Promise<Response> {
+  private async status(request: Request): Promise<Response> {
+    const watchSecret = readBearerToken(request);
     if (!watchSecret) {
       return jsonResponse({ error: "Missing watch secret" }, 401);
     }
 
-    const record = await this.getActiveRecord();
+    // Do all asynchronous work before the synchronous SQLite read/check/delete.
+    // Concurrent polls must never both receive the authorized payload.
+    const digest = await sha256Hex(watchSecret);
+    const record = this.getActiveRecord();
     if (!record) {
       return jsonResponse({ status: "expired" });
     }
-
-    if (await sha256Hex(watchSecret) !== record.watchSecretHash) {
-      return jsonResponse({ error: "Invalid watch secret" }, 403);
+    if (record.codeChallenge !== null && request.headers.get("x-pairing-auth") !== "bearer") {
+      return jsonResponse({ error: "Bearer authorization required" }, 401);
+    }
+    if (
+      record.provider !== request.headers.get("x-pairing-provider") ||
+      !hashesMatch(digest, record.watchSecretHash)
+    ) {
+      return jsonResponse({ error: "Invalid pairing credentials" }, 403);
     }
 
     if (record.status === "authorized") {
-      const musicUserToken = record.musicUserToken;
-      const authorizedPayload = record.authorizedPayload ?? {};
-      await this.state.storage.deleteAll();
-
-      return jsonResponse({
-        status: "authorized",
-        musicUserToken,
-        ...authorizedPayload
-      });
+      this.state.storage.kv.delete(SESSION_KEY);
+      return record.provider === "spotify" ?
+        jsonResponse({ status: "authorized", ...record.authorizedPayload }) :
+        jsonResponse({ status: "authorized", musicUserToken: record.musicUserToken });
     }
-
-    return jsonResponse({
-      status: record.status,
-      expiresAt: record.expiresAt
-    });
+    return jsonResponse({ status: "pending", expiresAt: record.expiresAt });
   }
 
   private async complete(request: Request): Promise<Response> {
     const input = await parseJsonBody<CompletePairingInput>(request);
-
-    if (!input.phoneSecret) {
+    if (typeof input.phoneSecret !== "string" || !input.phoneSecret) {
       return jsonResponse({ error: "Missing phone secret" }, 401);
     }
-
-    if (!input.musicUserToken?.trim()) {
+    if (typeof input.musicUserToken !== "string" || !input.musicUserToken.trim()) {
       return jsonResponse({ error: "Missing Apple Music user token" }, 400);
     }
 
-    const record = await this.getActiveRecord();
-    if (!record) {
-      return jsonResponse({ status: "expired" }, 410);
-    }
-
-    if (record.status !== "pending") {
-      return jsonResponse({ status: record.status }, 409);
-    }
-
-    if (await sha256Hex(input.phoneSecret) !== record.phoneSecretHash) {
+    const digest = await sha256Hex(input.phoneSecret);
+    const record = this.pendingSession("apple-music");
+    if (!hashesMatch(digest, record.phoneSecretHash)) {
       return jsonResponse({ error: "Invalid phone secret" }, 403);
     }
-
-    await this.state.storage.put<PairingSessionRecord>(SESSION_KEY, {
-      ...record,
-      status: "authorized",
-      musicUserToken: input.musicUserToken.trim()
-    });
-
-    return jsonResponse({
-      status: "authorized"
-    });
+    this.save({ ...record, status: "authorized", musicUserToken: input.musicUserToken.trim() });
+    return jsonResponse({ status: "authorized" });
   }
 
   private async prepareOAuth(request: Request): Promise<Response> {
     const input = await parseJsonBody<PrepareOAuthPairingInput>(request);
-
-    if (!input.phoneSecret) {
-      return jsonResponse({ error: "Missing phone secret" }, 401);
+    if (!input.phoneSecret || !input.stateSecret) {
+      return jsonResponse({ error: "Missing credentials" }, 401);
     }
-
-    if (!input.stateSecret?.trim()) {
-      return jsonResponse({ error: "Missing OAuth state secret" }, 400);
-    }
-
-    const record = await this.getActiveRecord();
-    if (!record) {
-      return jsonResponse({ status: "expired" }, 410);
-    }
-
-    if (record.status !== "pending") {
-      return jsonResponse({ status: record.status }, 409);
-    }
-
-    if (await sha256Hex(input.phoneSecret) !== record.phoneSecretHash) {
+    const [digest, stateHash] = await Promise.all([
+      sha256Hex(input.phoneSecret),
+      sha256Hex(input.stateSecret)
+    ]);
+    const record = this.pendingSession("spotify");
+    if (!hashesMatch(digest, record.phoneSecretHash)) {
       return jsonResponse({ error: "Invalid phone secret" }, 403);
     }
 
-    await this.state.storage.put<PairingSessionRecord>(SESSION_KEY, {
-      ...record,
-      oauthStateHash: await sha256Hex(input.stateSecret)
-    });
-
-    return jsonResponse({
-      status: "pending",
-      expiresAt: record.expiresAt
-    });
+    const clientId = this.env.SPOTIFY_CLIENT_ID?.trim();
+    const { codeChallenge } = record;
+    if (!isSpotifyOAuthValue(clientId) || (codeChallenge === null && !this.env.SPOTIFY_CLIENT_SECRET?.trim())) {
+      return jsonResponse({ error: "Spotify OAuth unavailable" }, 503);
+    }
+    const redirectUri = resolveSpotifyRedirectUri(this.env, input.publicBaseUrl);
+    // Pin the exact public client and redirect URI used on the phone. A new
+    // login replaces the old state but can never change this session's mode.
+    this.save({ ...record, oauth: { stateHash, clientId, redirectUri } });
+    return jsonResponse({ clientId, redirectUri, codeChallenge } satisfies PreparedSpotifyOAuth);
   }
 
   private async completeOAuth(request: Request): Promise<Response> {
-    const input = await parseJsonBody<CompleteOAuthPairingInput>(request);
-
-    if (!input.stateSecret?.trim()) {
-      return jsonResponse({ error: "Missing OAuth state secret" }, 401);
-    }
-
-    if (!isRecord(input.authorizedPayload)) {
-      return jsonResponse({ error: "Missing authorized payload" }, 400);
-    }
-
-    const record = await this.getActiveRecord();
-    if (!record) {
-      return jsonResponse({ status: "expired" }, 410);
-    }
-
-    if (record.status !== "pending") {
-      return jsonResponse({ status: record.status }, 409);
-    }
-
-    if (!record.oauthStateHash) {
-      return jsonResponse({ error: "OAuth state is not prepared" }, 409);
-    }
-
-    if (await sha256Hex(input.stateSecret) !== record.oauthStateHash) {
+    const { sessionId, stateSecret, code } = await parseJsonBody<CompleteOAuthPairingInput>(request);
+    const digest = await sha256Hex(stateSecret);
+    const record = this.pendingSession("spotify");
+    const { oauth } = record;
+    if (sessionId !== record.sessionId || !oauth || !hashesMatch(digest, oauth.stateHash)) {
       return jsonResponse({ error: "Invalid OAuth state" }, 403);
     }
+    if (code === null) {
+      // Spotify declined: consume this state, not the user's QR link.
+      this.save({ ...record, oauth: undefined });
+      return jsonResponse({ status: "cancelled" }, 400);
+    }
+    if (!isSpotifyOAuthValue(code)) {
+      return jsonResponse({ error: "Invalid OAuth code" }, 400);
+    }
 
-    await this.state.storage.put<PairingSessionRecord>(SESSION_KEY, {
-      ...record,
-      status: "authorized",
-      authorizedPayload: input.authorizedPayload
-    });
+    const { clientId, redirectUri } = oauth;
+    if (record.codeChallenge !== null) {
+      this.save({
+        ...record,
+        oauth: undefined,
+        status: "authorized",
+        authorizedPayload: { authorizationCode: code, clientId, redirectUri }
+      });
+      return jsonResponse({ status: "authorized", pkce: true });
+    }
 
-    return jsonResponse({
-      status: "authorized"
-    });
+    // Only legacy sessions may exchange here. Reserve the state before network
+    // I/O, then check the live record again so expiry cannot be undone.
+    this.save({ ...record, oauth: { ...oauth, exchanging: true } });
+    let payload;
+    try {
+      payload = await exchangeSpotifyCodeForToken({ env: this.env, client: oauth, code });
+    } catch {
+      this.state.storage.kv.delete(SESSION_KEY);
+      return jsonResponse({ error: "Spotify token exchange failed" }, 502);
+    }
+    const current = this.getActiveRecord();
+    if (!current) {
+      return jsonResponse({ status: "expired" }, 410);
+    }
+    if (
+      current.provider !== "spotify" || current.codeChallenge !== null ||
+      current.status !== "pending" || !current.oauth?.exchanging ||
+      !hashesMatch(digest, current.oauth.stateHash)
+    ) {
+      return jsonResponse({ error: "Invalid pairing state" }, 409);
+    }
+    this.save({ ...current, oauth: undefined, status: "authorized", authorizedPayload: payload });
+    return jsonResponse({ status: "authorized", pkce: false });
   }
 
-  private async getActiveRecord(): Promise<PairingSessionRecord | undefined> {
-    const record = await this.state.storage.get<PairingSessionRecord>(SESSION_KEY);
-
+  private pendingSession(provider: PairingSessionRecord["provider"]): PairingSessionRecord {
+    const record = this.getActiveRecord();
     if (!record) {
-      return undefined;
+      throw new HttpError(410, "Pairing expired");
     }
-
-    if (isExpired(record.expiresAt)) {
-      await this.state.storage.deleteAll();
-      return undefined;
+    if (record.provider !== provider) {
+      throw new HttpError(403, "Invalid pairing provider");
     }
-
+    if (record.status !== "pending" || record.oauth?.exchanging) {
+      throw new HttpError(409, "Pairing already claimed");
+    }
     return record;
   }
 
-  private errorResponse(error: unknown): Response {
-    if (error instanceof HttpError) {
-      return jsonResponse({ error: error.message }, error.status);
+  private getActiveRecord(): PairingSessionRecord | undefined {
+    const record = this.state.storage.kv.get<PairingSessionRecord>(SESSION_KEY);
+    if (!record) {
+      return undefined;
     }
-
-    return jsonResponse(
-      {
-        error: error instanceof Error ? error.message : "Unknown error"
-      },
-      500
-    );
+    // Do not infer a provider or protocol for untagged pre-upgrade sessions.
+    if (isExpired(record.expiresAt) || !record.provider || record.codeChallenge === undefined) {
+      this.state.storage.kv.delete(SESSION_KEY);
+      return undefined;
+    }
+    return record;
   }
-}
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  private save(record: PairingSessionRecord): void {
+    this.state.storage.kv.put(SESSION_KEY, record);
+  }
 }

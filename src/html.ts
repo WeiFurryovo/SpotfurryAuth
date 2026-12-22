@@ -51,7 +51,7 @@ export function renderSpotifyPairPage(params: {
         <div class="code">${escapeHtml(params.code ?? "---- ----")}</div>
         <a class="button" href="${escapeHtml(loginHref)}">登录 Spotify</a>
         <p class="hint">
-          授权后手表会拿到短期 access token。这个页面不会展示 client secret。
+          仅为你自己的手表授权。完成后请回到手表查看登录结果。
         </p>
       </main>
     `
@@ -66,9 +66,10 @@ export function renderSpotifyPairResultPage(params: {
   return layout({
     title: params.title,
     body: `
+      <script>history.replaceState(null, "", location.pathname);</script>
       <main class="card">
         <p class="eyebrow ${params.succeeded ? "" : "danger"}">
-          ${params.succeeded ? "Spotify 已连接" : "Spotify 连接失败"}
+          ${params.succeeded ? "Spotify" : "Spotify 连接失败"}
         </p>
         <h1>${escapeHtml(params.title)}</h1>
         <p>${escapeHtml(params.message)}</p>

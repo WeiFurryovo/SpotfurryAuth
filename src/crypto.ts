@@ -39,6 +39,17 @@ export async function sha256Hex(input: string): Promise<string> {
     .join("");
 }
 
+// Both inputs are fixed-size SHA-256 hex digests, never raw credentials.
+export function hashesMatch(actual: string, expected: string): boolean {
+  // The project's standard WebWorker lib omits this Workers extension.
+  const { subtle } = crypto;
+  if (!("timingSafeEqual" in subtle) || typeof subtle.timingSafeEqual !== "function") {
+    throw new Error("Secure comparison unavailable");
+  }
+  const encoder = new TextEncoder();
+  return subtle.timingSafeEqual(encoder.encode(actual), encoder.encode(expected));
+}
+
 export function importPkcs8Pem(
   pem: string,
   algorithm: EcKeyImportParams = { name: "ECDSA", namedCurve: "P-256" },

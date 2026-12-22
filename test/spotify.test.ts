@@ -7,54 +7,57 @@ import {
   resolveSpotifyRedirectUri,
   toSpotifyAuthorizedPayload
 } from "../src/spotify";
-import type { Env } from "../src/types";
-
-const env = {
-  SPOTIFY_CLIENT_ID: "client-id",
-  SPOTIFY_CLIENT_SECRET: "client-secret"
-} as Env;
 
 describe("Spotify OAuth helpers", () => {
-  it("uses the Web Playback scopes by default", () => {
-    expect(getSpotifyScopes({})).toEqual([
-      "streaming",
-      "user-read-email",
-      "user-read-private",
+  it("defaults to watch scopes and respects explicit overrides verbatim", () => {
+    const defaults = [
+      "user-read-playback-state",
       "user-modify-playback-state",
-      "user-read-playback-state"
-    ]);
+      "user-library-read",
+      "playlist-read-private",
+      "playlist-read-collaborative"
+    ];
+    expect(getSpotifyScopes({})).toEqual(defaults);
+    expect(getSpotifyScopes({ SPOTIFY_SCOPES: " " })).toEqual(defaults);
+    expect(getSpotifyScopes({ SPOTIFY_SCOPES: " streaming  user-read-email " }))
+      .toEqual(["streaming", "user-read-email"]);
   });
 
   it("creates and parses OAuth state without embedding the phone secret", () => {
-    const state = createSpotifyOAuthState("session-id", "state-secret");
+    const sessionId = "a".repeat(24);
+    const stateSecret = "b".repeat(43);
+    const state = createSpotifyOAuthState(sessionId, stateSecret);
 
-    expect(state).toBe("session-id.state-secret");
+    expect(state).toBe(`${sessionId}.${stateSecret}`);
     expect(state).not.toContain("phone-secret");
-    expect(parseSpotifyOAuthState(state)).toEqual({
-      sessionId: "session-id",
-      stateSecret: "state-secret"
-    });
+    expect(parseSpotifyOAuthState(state)).toEqual({ sessionId, stateSecret });
     expect(parseSpotifyOAuthState("bad-state")).toBeUndefined();
+    expect(parseSpotifyOAuthState(`${state}.extra`)).toBeUndefined();
+    expect(parseSpotifyOAuthState(` ${state}`)).toBeUndefined();
   });
 
-  it("builds the Spotify authorize URL with callback and scopes", () => {
+  it("builds the legacy Spotify authorize URL without PKCE", () => {
     const url = new URL(
       createSpotifyAuthorizeUrl({
-        env,
-        publicBaseUrl: "https://auth.example.com",
+        env: {},
+        prepared: {
+          clientId: "client-id",
+          redirectUri: "https://auth.example.com/spotify/callback",
+          codeChallenge: null
+        },
         state: "session.state"
       })
     );
 
-    expect(url.origin + url.pathname).toBe(
-      "https://accounts.spotify.com/authorize"
-    );
+    expect(url.origin + url.pathname).toBe("https://accounts.spotify.com/authorize");
     expect(url.searchParams.get("response_type")).toBe("code");
     expect(url.searchParams.get("client_id")).toBe("client-id");
     expect(url.searchParams.get("redirect_uri")).toBe(
       "https://auth.example.com/spotify/callback"
     );
-    expect(url.searchParams.get("scope")).toContain("streaming");
+    expect(url.searchParams.has("code_challenge")).toBe(false);
+    expect(url.searchParams.has("code_challenge_method")).toBe(false);
+    expect(url.searchParams.get("scope")).toBe(getSpotifyScopes({}).join(" "));
     expect(url.searchParams.get("state")).toBe("session.state");
   });
 

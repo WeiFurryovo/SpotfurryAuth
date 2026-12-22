@@ -1,3 +1,6 @@
+import type { PairingProvider } from "./pairing";
+import type { SpotifyAuthorizedPayload } from "./spotify";
+
 export interface Env {
   PAIRING_SESSION: DurableObjectNamespace;
   PUBLIC_BASE_URL?: string;
@@ -12,19 +15,28 @@ export interface Env {
   SPOTIFY_SCOPES?: string;
 }
 
-export type PairingStatus = "pending" | "authorized" | "expired";
+export interface SpotifyClient {
+  clientId: string;
+  redirectUri: string;
+}
+
+export interface PreparedSpotifyOAuth extends SpotifyClient {
+  codeChallenge: string | null;
+}
 
 export interface PairingSessionRecord {
   sessionId: string;
+  provider: PairingProvider;
+  codeChallenge: string | null;
   code: string;
   phoneSecretHash: string;
   watchSecretHash: string;
-  status: PairingStatus;
+  status: "pending" | "authorized";
   createdAt: number;
   expiresAt: number;
   musicUserToken?: string;
-  oauthStateHash?: string;
-  authorizedPayload?: Record<string, unknown>;
+  oauth?: SpotifyClient & { stateHash: string; exchanging?: boolean };
+  authorizedPayload?: SpotifyAuthorizedPayload | (SpotifyClient & { authorizationCode: string });
 }
 
 export interface StartPairingInput {
@@ -36,6 +48,11 @@ export interface StartPairingInput {
   expiresAt: number;
 }
 
+export interface StartSessionInput extends StartPairingInput {
+  provider: PairingProvider;
+  codeChallenge: string | null;
+}
+
 export interface StartPairingResponse {
   sessionId: string;
   watchSecret: string;
@@ -43,6 +60,7 @@ export interface StartPairingResponse {
   pairUrl: string;
   expiresAt: number;
   pollAfterMs: number;
+  pkce?: boolean;
 }
 
 export interface CompletePairingInput {
@@ -54,9 +72,11 @@ export interface CompletePairingInput {
 export interface PrepareOAuthPairingInput {
   phoneSecret: string;
   stateSecret: string;
+  publicBaseUrl: string;
 }
 
 export interface CompleteOAuthPairingInput {
+  sessionId: string;
   stateSecret: string;
-  authorizedPayload: Record<string, unknown>;
+  code: string | null;
 }
