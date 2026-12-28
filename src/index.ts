@@ -23,6 +23,7 @@ import { rateLimitResponse } from "./rateLimit";
 import { randomBase64Url } from "./crypto";
 import {
   createSpotifyAuthorizeUrl,
+  createSpotifyDesktopAuthorizeUrl,
   createSpotifyOAuthState,
   getSpotifyScopes,
   hasSpotifyOAuthConfig,
@@ -35,13 +36,16 @@ import {
 import {
   renderAppleMusicPairPage,
   renderHomePage,
+  renderSpotifyDesktopPairPage,
   renderSpotifyPairPage,
   renderSpotifyPairResultPage
 } from "./html";
 import type {
+  CompleteDesktopPairingInput,
   CompleteOAuthPairingInput,
   CompletePairingInput,
   Env,
+  PrepareDesktopOAuthInput,
   PreparedSpotifyOAuth,
   PrepareOAuthPairingInput,
   StartPairingResponse,
@@ -81,6 +85,55 @@ app.get("/spotify/pair", (context) => {
       code: context.req.query("code")
     })
   );
+});
+
+app.get("/spotify/desktop/pair", (context) => {
+  return htmlResponse(
+    renderSpotifyDesktopPairPage({
+      sessionId: context.req.query("s"),
+      phoneSecret: context.req.query("p"),
+      code: context.req.query("code")
+    })
+  );
+});
+
+app.get("/spotify/desktop/login", async (context) => {
+  const sessionId = context.req.query("s") ?? "";
+  const phoneSecret = context.req.query("p") ?? "";
+  if (context.req.method !== "GET" || !sessionId || !phoneSecret) {
+    return spotifyResult("无法连接 Spotify", "配对链接无效，请刷新手表二维码后重试。", false, 400);
+  }
+
+  const stateSecret = randomBase64Url(32);
+  const objectResponse = await pairingObject(context.env, sessionId).fetch(
+    "https://pairing-session/desktop/prepare",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        phoneSecret,
+        stateSecret
+      } satisfies PrepareDesktopOAuthInput)
+    }
+  );
+  if (!objectResponse.ok) {
+    return spotifyResult(
+      "无法连接 Spotify",
+      "无法准备 Desktop 授权，请回到手表刷新二维码后重试。",
+      false,
+      objectResponse.status
+    );
+  }
+
+  const prepared = await objectResponse.json<PreparedSpotifyOAuth>();
+  if (!prepared.codeChallenge) {
+    return spotifyResult("无法连接 Spotify", "缺少 PKCE 校验参数，请刷新二维码后重试。", false, 500);
+  }
+  const authorizeUrl = createSpotifyDesktopAuthorizeUrl({
+    codeChallenge: prepared.codeChallenge,
+    state: createSpotifyOAuthState(sessionId, stateSecret)
+  });
+  return htmlResponse("", { status: 302, headers: { location: authorizeUrl } });
 });
 
 app.get("/spotify/login", async (context) => {
@@ -175,7 +228,8 @@ app.get("/api/health", (context) => {
     spotifyOAuthConfigured: hasSpotifyOAuthConfig(context.env),
     spotifyWatchPkce: true,
     spotifyWatchPkceConfigured: hasSpotifyWatchClient(context.env),
-    spotifyWatchScopesConfigured: SPOTIFY_DEFAULT_SCOPES.every((scope) => scopes.has(scope))
+    spotifyWatchScopesConfigured: SPOTIFY_DEFAULT_SCOPES.every((scope) => scopes.has(scope)),
+    spotifyDesktopPlayPlay: true
   });
 });
 
@@ -200,8 +254,32 @@ app.post("/api/spotify/pairing/start", async (context) => {
   return await startPairing(context.env, context.req.raw, "spotify");
 });
 
+app.post("/api/spotify/desktop/pairing/start", async (context) => {
+  return await startPairing(context.env, context.req.raw, "spotify-desktop");
+});
+
+app.post("/api/spotify/desktop/pairing/complete", async (context) => {
+  const input = await parseJsonBody<CompleteDesktopPairingInput>(context.req.raw);
+  const sessionId = input.sessionId?.trim();
+  if (!sessionId) {
+    return jsonResponse({ error: "Missing sessionId" }, 400);
+  }
+  return await pairingObject(context.env, sessionId).fetch(
+    "https://pairing-session/desktop/complete",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input)
+    }
+  );
+});
+
 app.get("/api/spotify/pairing/status", async (context) => {
   return await fetchPairingStatus(context.env, context.req.raw, "spotify");
+});
+
+app.get("/api/spotify/desktop/pairing/status", async (context) => {
+  return await fetchPairingStatus(context.env, context.req.raw, "spotify-desktop");
 });
 
 app.get("/api/pairing/status", async (context) => {
@@ -214,10 +292,16 @@ async function startPairing(
   provider: PairingProvider
 ): Promise<Response> {
   const codeChallenge = request.headers.get("X-Spotfurry-PKCE");
-  if (codeChallenge !== null && (provider !== "spotify" || !isSpotifyChallenge(codeChallenge))) {
+  if (provider === "spotify-desktop" && !isSpotifyChallenge(codeChallenge)) {
+    return jsonResponse({ error: "Desktop pairing requires a valid PKCE challenge" }, 400);
+  }
+  if (
+    codeChallenge !== null &&
+    ((provider !== "spotify" && provider !== "spotify-desktop") || !isSpotifyChallenge(codeChallenge))
+  ) {
     return jsonResponse({ error: "Invalid PKCE challenge" }, 400);
   }
-  if (codeChallenge !== null && !hasSpotifyWatchClient(env)) {
+  if (provider === "spotify" && codeChallenge !== null && !hasSpotifyWatchClient(env)) {
     return jsonResponse({ error: "Spotify OAuth unavailable" }, 503);
   }
 
@@ -309,7 +393,7 @@ async function fetchPairingStatus(
       }
     }
   );
-  if (!objectResponse.ok || provider === "spotify") {
+  if (!objectResponse.ok || provider === "spotify" || provider === "spotify-desktop") {
     return objectResponse;
   }
   const payload = await objectResponse.json<Record<string, unknown>>();

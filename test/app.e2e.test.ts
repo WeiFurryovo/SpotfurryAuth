@@ -526,6 +526,91 @@ describe("SpotfurryAuth routes", () => {
       error: "Too many requests"
     });
   });
+
+  it("supports Spotify Desktop PlayPlay pairing via pasted callback URL", async () => {
+    const env = createTestEnv();
+    const startResponse = await fetchApp("/api/spotify/desktop/pairing/start", env, {
+      method: "POST",
+      headers: { "X-Spotfurry-PKCE": CHALLENGE }
+    });
+    expect(startResponse.status).toBe(200);
+    const start = await startResponse.json<import("../src/types").StartPairingResponse>();
+    expect(start.pkce).toBe(true);
+    const pair = new URL(start.pairUrl);
+    expect(pair.pathname).toBe("/spotify/desktop/pair");
+    const phoneSecret = pair.searchParams.get("p")!;
+
+    const pairHtml = await (await fetchApp(pair.pathname + pair.search, env)).text();
+    expect(pairHtml).toContain("PlayPlay v5");
+
+    const loginRes = await fetchApp(`/spotify/desktop/login?s=${start.sessionId}&p=${phoneSecret}`, env);
+    expect(loginRes.status).toBe(302);
+    const authUrl = new URL(loginRes.headers.get("location")!);
+    expect(authUrl.searchParams.get("client_id")).toBe("65b708073fc0480ea92a077233ca87bd");
+    expect(authUrl.searchParams.get("redirect_uri")).toBe("http://127.0.0.1:8898/login");
+    const state = authUrl.searchParams.get("state")!;
+
+    const completeRes = await fetchApp("/api/spotify/desktop/pairing/complete", env, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: start.sessionId,
+        phoneSecret,
+        callbackUrl: `http://127.0.0.1:8898/login?code=AQD_desktop_code&state=${encodeURIComponent(state)}`
+      })
+    });
+    expect(completeRes.status).toBe(200);
+
+    const statusRes = await fetchApp(
+      `/api/spotify/desktop/pairing/status?sessionId=${start.sessionId}`,
+      env,
+      { headers: { authorization: `Bearer ${start.watchSecret}` } }
+    );
+    expect(statusRes.status).toBe(200);
+    expect(await readJson(statusRes)).toEqual({
+      status: "authorized",
+      mode: "code",
+      clientId: "65b708073fc0480ea92a077233ca87bd",
+      redirectUri: "http://127.0.0.1:8898/login",
+      authorizationCode: "AQD_desktop_code"
+    });
+  });
+
+  it("supports Spotify Desktop PlayPlay pairing via portable credentials import", async () => {
+    const env = createTestEnv();
+    const startResponse = await fetchApp("/api/spotify/desktop/pairing/start", env, {
+      method: "POST",
+      headers: { "X-Spotfurry-PKCE": CHALLENGE }
+    });
+    const start = await startResponse.json<import("../src/types").StartPairingResponse>();
+    const phoneSecret = new URL(start.pairUrl).searchParams.get("p")!;
+    const pem = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgtestkeydata1234567890\n-----END PRIVATE KEY-----";
+
+    const completeRes = await fetchApp("/api/spotify/desktop/pairing/complete", env, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: start.sessionId,
+        phoneSecret,
+        refreshToken: "AQD_refresh_token_123",
+        dpopPrivateKeyPem: pem
+      })
+    });
+    expect(completeRes.status).toBe(200);
+
+    const statusRes = await fetchApp(
+      `/api/spotify/desktop/pairing/status?sessionId=${start.sessionId}`,
+      env,
+      { headers: { authorization: `Bearer ${start.watchSecret}` } }
+    );
+    expect(await readJson(statusRes)).toEqual({
+      status: "authorized",
+      mode: "credentials",
+      clientId: "65b708073fc0480ea92a077233ca87bd",
+      refreshToken: "AQD_refresh_token_123",
+      dpopPrivateKeyPem: pem
+    });
+  });
 });
 
 // Public S256 example challenge, not a credential.

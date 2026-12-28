@@ -4,6 +4,99 @@ import type { Env, PreparedSpotifyOAuth, SpotifyClient } from "./types";
 const SPOTIFY_AUTHORIZE_ENDPOINT = "https://accounts.spotify.com/authorize";
 const SPOTIFY_TOKEN_ENDPOINT = "https://accounts.spotify.com/api/token";
 
+export const SPOTIFY_DESKTOP_CLIENT_ID = "65b708073fc0480ea92a077233ca87bd";
+export const SPOTIFY_DESKTOP_REDIRECT_URI = "http://127.0.0.1:8898/login";
+export const SPOTIFY_DESKTOP_SCOPES = [
+  "streaming",
+  "user-read-email",
+  "user-read-private",
+  "user-read-playback-state",
+  "user-modify-playback-state",
+  "playlist-read",
+  "playlist-read-private",
+  "playlist-read-collaborative",
+  "playlist-modify",
+  "playlist-modify-private",
+  "playlist-modify-public",
+  "user-library-read",
+  "user-library-modify",
+  "user-follow-read",
+  "user-follow-modify",
+  "user-personalized",
+  "user-modify",
+  "user-read-recently-played",
+  "user-top-read"
+] as const;
+
+export function createSpotifyDesktopAuthorizeUrl(params: {
+  codeChallenge: string;
+  state: string;
+}): string {
+  if (!isSpotifyChallenge(params.codeChallenge)) {
+    throw new HttpError(400, "Invalid PKCE challenge");
+  }
+  const url = new URL(SPOTIFY_AUTHORIZE_ENDPOINT);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", SPOTIFY_DESKTOP_CLIENT_ID);
+  url.searchParams.set("scope", SPOTIFY_DESKTOP_SCOPES.join(" "));
+  url.searchParams.set("redirect_uri", SPOTIFY_DESKTOP_REDIRECT_URI);
+  url.searchParams.set("state", params.state);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("code_challenge", params.codeChallenge);
+  return url.toString();
+}
+
+export function parseDesktopCallbackInput(rawInput: string): {
+  code: string;
+  state?: string;
+} {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new HttpError(400, "Missing callback URL");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HttpError(400, "Invalid callback URL");
+  }
+  if (
+    parsed.protocol !== "http:" ||
+    parsed.hostname !== "127.0.0.1" ||
+    parsed.port !== "8898" ||
+    parsed.pathname !== "/login" ||
+    parsed.hash !== ""
+  ) {
+    throw new HttpError(400, "Callback URL must match http://127.0.0.1:8898/login");
+  }
+  const error = parsed.searchParams.get("error");
+  if (error) {
+    throw new HttpError(400, "Spotify authorization was declined");
+  }
+  const codes = parsed.searchParams.getAll("code");
+  if (codes.length !== 1 || !isSpotifyOAuthValue(codes[0])) {
+    throw new HttpError(400, "Invalid authorization code in callback URL");
+  }
+  const states = parsed.searchParams.getAll("state");
+  if (states.length > 1) {
+    throw new HttpError(400, "Duplicate state parameter in callback URL");
+  }
+  const state = states.length === 1 ? states[0].trim() : undefined;
+  return { code: codes[0], state: state || undefined };
+}
+
+export function isValidPemPrivateKey(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.length >= 64 &&
+    trimmed.length <= 4096 &&
+    trimmed.includes("BEGIN") &&
+    trimmed.includes("PRIVATE KEY") &&
+    trimmed.includes("END")
+  );
+}
+
 export const SPOTIFY_DEFAULT_SCOPES = [
   "user-read-playback-state",
   "user-modify-playback-state",

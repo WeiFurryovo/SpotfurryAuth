@@ -5,13 +5,20 @@ import {
   exchangeSpotifyCodeForToken,
   isSpotifyChallenge,
   isSpotifyOAuthValue,
-  resolveSpotifyRedirectUri
+  isValidPemPrivateKey,
+  parseDesktopCallbackInput,
+  parseSpotifyOAuthState,
+  resolveSpotifyRedirectUri,
+  SPOTIFY_DESKTOP_CLIENT_ID,
+  SPOTIFY_DESKTOP_REDIRECT_URI
 } from "./spotify";
 import type {
+  CompleteDesktopPairingInput,
   CompleteOAuthPairingInput,
   CompletePairingInput,
   Env,
   PairingSessionRecord,
+  PrepareDesktopOAuthInput,
   PreparedSpotifyOAuth,
   PrepareOAuthPairingInput,
   StartSessionInput
@@ -49,6 +56,14 @@ export class PairingSessionObject {
         return await this.completeOAuth(request);
       }
 
+      if (request.method === "POST" && url.pathname === "/desktop/prepare") {
+        return await this.prepareDesktopOAuth(request);
+      }
+
+      if (request.method === "POST" && url.pathname === "/desktop/complete") {
+        return await this.completeDesktopPairing(request);
+      }
+
       return jsonResponse({ error: "Not found" }, 404);
     } catch (error) {
       return jsonResponse({ error: "Pairing failed" }, error instanceof HttpError ? error.status : 500);
@@ -62,9 +77,11 @@ export class PairingSessionObject {
   private async start(request: Request): Promise<Response> {
     const input = await parseJsonBody<StartSessionInput>(request);
     const { provider, codeChallenge } = input;
+    const isSpotifyLike = provider === "spotify" || provider === "spotify-desktop";
     if (
-      (provider !== "spotify" && provider !== "apple-music") ||
-      (codeChallenge !== null && (provider !== "spotify" || !isSpotifyChallenge(codeChallenge)))
+      (provider !== "spotify" && provider !== "apple-music" && provider !== "spotify-desktop") ||
+      (provider === "spotify-desktop" && !isSpotifyChallenge(codeChallenge)) ||
+      (codeChallenge !== null && (!isSpotifyLike || !isSpotifyChallenge(codeChallenge)))
     ) {
       return jsonResponse({ error: "Invalid pairing mode" }, 400);
     }
@@ -119,7 +136,7 @@ export class PairingSessionObject {
     }
     if (record.status === "authorized") {
       this.state.storage.kv.delete(SESSION_KEY);
-      return record.provider === "spotify" ?
+      return record.provider === "spotify" || record.provider === "spotify-desktop" ?
         jsonResponse({ status: "authorized", ...record.authorizedPayload }) :
         jsonResponse({ status: "authorized", musicUserToken: record.musicUserToken });
     }
@@ -223,6 +240,113 @@ export class PairingSessionObject {
     }
     this.save({ ...current, oauth: undefined, status: "authorized", authorizedPayload: payload });
     return jsonResponse({ status: "authorized", pkce: false });
+  }
+
+  private async prepareDesktopOAuth(request: Request): Promise<Response> {
+    const input = await parseJsonBody<PrepareDesktopOAuthInput>(request);
+    if (!input.phoneSecret || !input.stateSecret) {
+      return jsonResponse({ error: "Missing credentials" }, 401);
+    }
+    const [digest, stateHash] = await Promise.all([
+      sha256Hex(input.phoneSecret),
+      sha256Hex(input.stateSecret)
+    ]);
+    const record = this.pendingSession("spotify-desktop");
+    if (!hashesMatch(digest, record.phoneSecretHash)) {
+      return jsonResponse({ error: "Invalid phone secret" }, 403);
+    }
+    if (!record.codeChallenge) {
+      return jsonResponse({ error: "Missing PKCE challenge" }, 400);
+    }
+    this.save({
+      ...record,
+      oauth: {
+        stateHash,
+        clientId: SPOTIFY_DESKTOP_CLIENT_ID,
+        redirectUri: SPOTIFY_DESKTOP_REDIRECT_URI
+      }
+    });
+    return jsonResponse({
+      clientId: SPOTIFY_DESKTOP_CLIENT_ID,
+      redirectUri: SPOTIFY_DESKTOP_REDIRECT_URI,
+      codeChallenge: record.codeChallenge
+    } satisfies PreparedSpotifyOAuth);
+  }
+
+  private async completeDesktopPairing(request: Request): Promise<Response> {
+    const input = await parseJsonBody<CompleteDesktopPairingInput>(request);
+    if (typeof input.phoneSecret !== "string" || !input.phoneSecret) {
+      return jsonResponse({ error: "Missing phone secret" }, 401);
+    }
+    const digest = await sha256Hex(input.phoneSecret);
+    const record = this.pendingSession("spotify-desktop");
+    if (!hashesMatch(digest, record.phoneSecretHash)) {
+      return jsonResponse({ error: "Invalid phone secret" }, 403);
+    }
+
+    const hasCallback = typeof input.callbackUrl === "string" && input.callbackUrl.trim().length > 0;
+    const hasRefresh = typeof input.refreshToken === "string" && input.refreshToken.trim().length > 0;
+    if (hasCallback && hasRefresh) {
+      return jsonResponse({ error: "Provide either callbackUrl or credentials, not both" }, 400);
+    }
+
+    if (hasCallback) {
+      const parsed = parseDesktopCallbackInput(input.callbackUrl!);
+      if (record.oauth) {
+        if (!parsed.state) {
+          return jsonResponse({ error: "Missing state in callback URL" }, 400);
+        }
+        const parsedState = parseSpotifyOAuthState(parsed.state);
+        if (!parsedState || parsedState.sessionId !== record.sessionId) {
+          return jsonResponse({ error: "Callback state does not match this pairing session" }, 403);
+        }
+        const stateDigest = await sha256Hex(parsedState.stateSecret);
+        if (!hashesMatch(stateDigest, record.oauth.stateHash)) {
+          return jsonResponse({ error: "Callback state mismatch; please retry from the latest login button" }, 403);
+        }
+      }
+      this.save({
+        ...record,
+        oauth: undefined,
+        status: "authorized",
+        authorizedPayload: {
+          mode: "code",
+          clientId: SPOTIFY_DESKTOP_CLIENT_ID,
+          redirectUri: SPOTIFY_DESKTOP_REDIRECT_URI,
+          authorizationCode: parsed.code
+        }
+      });
+      return jsonResponse({ status: "authorized", mode: "code" });
+    }
+
+    if (hasRefresh) {
+      const refreshToken = input.refreshToken!.trim();
+      const dpopPrivateKeyPem = input.dpopPrivateKeyPem?.trim() ?? "";
+      const clientId = input.clientId?.trim() || SPOTIFY_DESKTOP_CLIENT_ID;
+      if (!isSpotifyOAuthValue(refreshToken)) {
+        return jsonResponse({ error: "Invalid refreshToken" }, 400);
+      }
+      if (!isSpotifyOAuthValue(clientId)) {
+        return jsonResponse({ error: "Invalid clientId" }, 400);
+      }
+      if (!isValidPemPrivateKey(dpopPrivateKeyPem)) {
+        return jsonResponse({ error: "Invalid dpopPrivateKeyPem" }, 400);
+      }
+      this.save({
+        ...record,
+        oauth: undefined,
+        status: "authorized",
+        authorizedPayload: {
+          mode: "credentials",
+          clientId,
+          refreshToken,
+          dpopPrivateKeyPem
+        }
+      });
+      return jsonResponse({ status: "authorized", mode: "credentials" });
+    }
+
+    return jsonResponse({ error: "Missing callbackUrl or portable credentials" }, 400);
   }
 
   private pendingSession(provider: PairingSessionRecord["provider"]): PairingSessionRecord {

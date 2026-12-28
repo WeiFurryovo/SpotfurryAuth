@@ -58,6 +58,133 @@ export function renderSpotifyPairPage(params: {
   });
 }
 
+export function renderSpotifyDesktopPairPage(params: {
+  sessionId?: string;
+  phoneSecret?: string;
+  code?: string;
+}): string {
+  if (!params.sessionId || !params.phoneSecret) {
+    return layout({
+      title: "无法配对",
+      body: `
+        <main class="card">
+          <p class="eyebrow danger">配对链接无效</p>
+          <h1>缺少扫码参数</h1>
+          <p>请回到 Spotfurry 手表端刷新二维码，然后重新扫码。</p>
+        </main>
+      `
+    });
+  }
+
+  const loginHref =
+    `/spotify/desktop/login?s=${encodeURIComponent(params.sessionId)}` +
+    `&p=${encodeURIComponent(params.phoneSecret)}`;
+
+  return layout({
+    title: "Spotify PlayPlay 本机授权",
+    body: `
+      <main class="card">
+        <p class="eyebrow">Spotify · PlayPlay v5</p>
+        <h1>手表独立播放授权</h1>
+        <p>
+          确认配对码与手表显示一致。此模式使用 Spotify Desktop 客户端协议，存在账号受限风险，建议仅用于自用或小号。
+        </p>
+        <div class="code">${escapeHtml(params.code ?? "---- ----")}</div>
+
+        <section class="panel">
+          <h2>方式一：浏览器登录并粘贴回调链接</h2>
+          <p class="hint">
+            1. 点击下方按钮前往 Spotify 登录并同意授权。<br>
+            2. 授权完成后，浏览器会跳转到 <code>http://127.0.0.1:8898/login?code=...</code> 并提示“无法访问此网站”——这是正常的。<br>
+            3. 复制浏览器地址栏中的<strong>完整链接</strong>，回到本页粘贴提交即可。
+          </p>
+          <a class="button" href="${escapeHtml(loginHref)}" target="_blank" rel="noopener">1. 打开 Spotify 授权页</a>
+          <label class="field-label" for="callback-url">2. 粘贴完整回调 URL</label>
+          <textarea id="callback-url" rows="3" placeholder="http://127.0.0.1:8898/login?code=...&amp;state=..."></textarea>
+          <button id="submit-callback" type="button">提交回调链接到手表</button>
+        </section>
+
+        <details class="panel">
+          <summary>方式二：直接导入桌面凭据（PortableCredentials JSON）</summary>
+          <p class="hint">
+            可粘贴 Flutify 或桌面端导出的 JSON（包含 <code>refresh_token</code> 与 <code>dpop_private_key_pem</code>）。
+          </p>
+          <textarea id="portable-json" rows="5" placeholder='{"client_id":"65b708073fc0480ea92a077233ca87bd","refresh_token":"...","dpop_private_key_pem":"-----BEGIN PRIVATE KEY-----\n..."}'></textarea>
+          <button id="submit-portable" type="button" class="secondary">导入桌面凭据到手表</button>
+        </details>
+
+        <p id="status" class="status">等待操作</p>
+      </main>
+      <script>
+        const sessionId = ${JSON.stringify(params.sessionId)};
+        const phoneSecret = ${JSON.stringify(params.phoneSecret)};
+        const statusNode = document.getElementById("status");
+        const cbInput = document.getElementById("callback-url");
+        const cbBtn = document.getElementById("submit-callback");
+        const jsonInput = document.getElementById("portable-json");
+        const jsonBtn = document.getElementById("submit-portable");
+
+        function setStatus(message, failed = false) {
+          statusNode.textContent = message;
+          statusNode.classList.toggle("failed", failed);
+        }
+
+        async function postComplete(payload, button) {
+          button.disabled = true;
+          setStatus("正在提交到手表配对会话...");
+          try {
+            const response = await fetch("/api/spotify/desktop/pairing/complete", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ sessionId, phoneSecret, ...payload })
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+              throw new Error(data.error || "提交失败，请检查输入或刷新手表二维码");
+            }
+            setStatus("已提交！请回到手表查看本机授权结果。");
+          } catch (error) {
+            button.disabled = false;
+            setStatus(error instanceof Error ? error.message : "提交失败", true);
+          }
+        }
+
+        cbBtn.addEventListener("click", () => {
+          const callbackUrl = cbInput.value.trim();
+          if (!callbackUrl) {
+            setStatus("请先粘贴完整的 http://127.0.0.1:8898/login?code=... 链接", true);
+            return;
+          }
+          postComplete({ callbackUrl }, cbBtn);
+        });
+
+        jsonBtn.addEventListener("click", () => {
+          const raw = jsonInput.value.trim();
+          if (!raw) {
+            setStatus("请先粘贴凭据 JSON", true);
+            return;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            setStatus("JSON 格式无效，请检查内容是否完整", true);
+            return;
+          }
+          const refreshToken = (parsed.refresh_token || parsed.refreshToken || "").trim();
+          const dpopPrivateKeyPem = (parsed.dpop_private_key_pem || parsed.dpopPrivateKeyPem || "").trim();
+          const clientId = (parsed.client_id || parsed.clientId || "").trim() || undefined;
+          if (!refreshToken || !dpopPrivateKeyPem) {
+            setStatus("JSON 缺少 refresh_token 或 dpop_private_key_pem", true);
+            return;
+          }
+          postComplete({ refreshToken, dpopPrivateKeyPem, clientId }, jsonBtn);
+        });
+      </script>
+    `
+  });
+}
+
 export function renderSpotifyPairResultPage(params: {
   succeeded: boolean;
   title: string;
@@ -292,6 +419,53 @@ function layout(params: {
 
       .status.failed {
         color: #ffb2b2;
+      }
+
+      .panel {
+        margin-top: 20px;
+        padding: 16px;
+        border-radius: 20px;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        background: rgba(255, 255, 255, 0.03);
+      }
+
+      .panel h2,
+      .panel summary {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 700;
+        color: #f4f4f4;
+        cursor: pointer;
+      }
+
+      .field-label {
+        display: block;
+        margin: 14px 0 8px;
+        font-size: 13px;
+        color: #c8c8c8;
+      }
+
+      textarea {
+        width: 100%;
+        margin-bottom: 12px;
+        padding: 12px;
+        border-radius: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(0, 0, 0, 0.55);
+        color: #f4f4f4;
+        font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+        resize: vertical;
+      }
+
+      button.secondary {
+        background: rgba(255, 255, 255, 0.12);
+        color: #f4f4f4;
+      }
+
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.92em;
+        color: #d8ffe4;
       }
     </style>
   </head>

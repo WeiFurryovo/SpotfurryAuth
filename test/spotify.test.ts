@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   createSpotifyAuthorizeUrl,
+  createSpotifyDesktopAuthorizeUrl,
   createSpotifyOAuthState,
   getSpotifyScopes,
+  parseDesktopCallbackInput,
   parseSpotifyOAuthState,
   resolveSpotifyRedirectUri,
+  SPOTIFY_DESKTOP_CLIENT_ID,
+  SPOTIFY_DESKTOP_REDIRECT_URI,
   toSpotifyAuthorizedPayload
 } from "../src/spotify";
 
@@ -87,5 +91,32 @@ describe("Spotify OAuth helpers", () => {
     });
     expect(payload).not.toHaveProperty("refresh_token");
     expect(payload).not.toHaveProperty("refreshToken");
+  });
+
+  it("builds desktop authorize URL and validates pasted 127.0.0.1 callback URL", () => {
+    const challenge = "a".repeat(43);
+    const authUrl = new URL(
+      createSpotifyDesktopAuthorizeUrl({
+        codeChallenge: challenge,
+        state: "session.state"
+      })
+    );
+    expect(authUrl.searchParams.get("client_id")).toBe(SPOTIFY_DESKTOP_CLIENT_ID);
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(SPOTIFY_DESKTOP_REDIRECT_URI);
+    expect(authUrl.searchParams.get("code_challenge")).toBe(challenge);
+    expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+
+    expect(
+      parseDesktopCallbackInput(
+        "http://127.0.0.1:8898/login?code=AQD_valid_code&state=abc.def"
+      )
+    ).toEqual({ code: "AQD_valid_code", state: "abc.def" });
+
+    expect(() =>
+      parseDesktopCallbackInput("https://evil.example/login?code=123")
+    ).toThrow();
+    expect(() =>
+      parseDesktopCallbackInput("http://127.0.0.1:8898/login?code=123#frag")
+    ).toThrow();
   });
 });

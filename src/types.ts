@@ -24,6 +24,15 @@ export interface PreparedSpotifyOAuth extends SpotifyClient {
   codeChallenge: string | null;
 }
 
+export interface SpotifyDesktopAuthorizedPayload {
+  mode: "code" | "credentials";
+  clientId: string;
+  redirectUri?: string;
+  authorizationCode?: string;
+  refreshToken?: string;
+  dpopPrivateKeyPem?: string;
+}
+
 export interface PairingSessionRecord {
   sessionId: string;
   provider: PairingProvider;
@@ -36,7 +45,10 @@ export interface PairingSessionRecord {
   expiresAt: number;
   musicUserToken?: string;
   oauth?: SpotifyClient & { stateHash: string; exchanging?: boolean };
-  authorizedPayload?: SpotifyAuthorizedPayload | (SpotifyClient & { authorizationCode: string });
+  authorizedPayload?:
+    | SpotifyAuthorizedPayload
+    | (SpotifyClient & { authorizationCode: string })
+    | SpotifyDesktopAuthorizedPayload;
 }
 
 export interface StartPairingInput {
@@ -79,4 +91,18 @@ export interface CompleteOAuthPairingInput {
   sessionId: string;
   stateSecret: string;
   code: string | null;
+}
+
+export interface PrepareDesktopOAuthInput {
+  phoneSecret: string;
+  stateSecret: string;
+}
+
+export interface CompleteDesktopPairingInput {
+  sessionId: string;
+  phoneSecret: string;
+  callbackUrl?: string;
+  refreshToken?: string;
+  dpopPrivateKeyPem?: string;
+  clientId?: string;
 }

@@ -39,6 +39,18 @@ const RATE_LIMIT_RULES: RateLimitRule[] = [
   },
   {
     method: "POST",
+    path: "/api/spotify/desktop/pairing/start",
+    windowMs: 60_000,
+    maxRequests: 20
+  },
+  {
+    method: "POST",
+    path: "/api/spotify/desktop/pairing/complete",
+    windowMs: 60_000,
+    maxRequests: 40
+  },
+  {
+    method: "POST",
     path: "/api/pairing/complete",
     windowMs: 60_000,
     maxRequests: 40
@@ -52,6 +64,12 @@ const RATE_LIMIT_RULES: RateLimitRule[] = [
   {
     method: "GET",
     path: "/api/spotify/pairing/status",
+    windowMs: 60_000,
+    maxRequests: 180
+  },
+  {
+    method: "GET",
+    path: "/api/spotify/desktop/pairing/status",
     windowMs: 60_000,
     maxRequests: 180
   }

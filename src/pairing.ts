@@ -2,7 +2,7 @@ import { randomBase64Url } from "./crypto";
 import type { StartPairingInput } from "./types";
 
 const READABLE_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-export type PairingProvider = "apple-music" | "spotify";
+export type PairingProvider = "apple-music" | "spotify" | "spotify-desktop";
 
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const POLL_AFTER_MS = 2 * 1000;
@@ -28,7 +28,9 @@ export function createPairUrl(
   const path =
     provider === "spotify" ?
       "/spotify/pair" :
-      "/apple-music/pair";
+      provider === "spotify-desktop" ?
+        "/spotify/desktop/pair" :
+        "/apple-music/pair";
   const url = new URL(path, normalizeBaseUrl(baseUrl));
   url.searchParams.set("s", session.sessionId);
   url.searchParams.set("p", session.phoneSecret);
