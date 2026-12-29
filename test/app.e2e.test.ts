@@ -611,6 +611,35 @@ describe("SpotfurryAuth routes", () => {
       dpopPrivateKeyPem: pem
     });
   });
+
+  it("keeps recent desktop OAuth states valid across prefetch or repeated clicks", async () => {
+    const env = createTestEnv();
+    const startResponse = await fetchApp("/api/spotify/desktop/pairing/start", env, {
+      method: "POST",
+      headers: { "X-Spotfurry-PKCE": CHALLENGE }
+    });
+    const start = await startResponse.json<import("../src/types").StartPairingResponse>();
+    const phoneSecret = new URL(start.pairUrl).searchParams.get("p")!;
+
+    const firstLogin = await fetchApp(`/spotify/desktop/login?s=${start.sessionId}&p=${phoneSecret}`, env);
+    expect(firstLogin.status).toBe(302);
+    const firstState = new URL(firstLogin.headers.get("location")!).searchParams.get("state")!;
+
+    // Simulate browser prefetch or user tapping the button again.
+    const secondLogin = await fetchApp(`/spotify/desktop/login?s=${start.sessionId}&p=${phoneSecret}`, env);
+    expect(secondLogin.status).toBe(302);
+
+    const completeRes = await fetchApp("/api/spotify/desktop/pairing/complete", env, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: start.sessionId,
+        phoneSecret,
+        callbackUrl: `http://127.0.0.1:8898/login?code=AQD_first_tab_code&state=${encodeURIComponent(firstState)}`
+      })
+    });
+    expect(completeRes.status).toBe(200);
+  });
 });
 
 // Public S256 example challenge, not a credential.

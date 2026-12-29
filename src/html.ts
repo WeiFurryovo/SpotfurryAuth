@@ -98,7 +98,7 @@ export function renderSpotifyDesktopPairPage(params: {
             2. 授权完成后，浏览器会跳转到 <code>http://127.0.0.1:8898/login?code=...</code> 并提示“无法访问此网站”——这是正常的。<br>
             3. 复制浏览器地址栏中的<strong>完整链接</strong>，回到本页粘贴提交即可。
           </p>
-          <a class="button" href="${escapeHtml(loginHref)}" target="_blank" rel="noopener">1. 打开 Spotify 授权页</a>
+          <button id="open-spotify-auth" type="button">1. 打开 Spotify 授权页</button>
           <label class="field-label" for="callback-url">2. 粘贴完整回调 URL</label>
           <textarea id="callback-url" rows="3" placeholder="http://127.0.0.1:8898/login?code=...&amp;state=..."></textarea>
           <button id="submit-callback" type="button">提交回调链接到手表</button>
@@ -118,11 +118,20 @@ export function renderSpotifyDesktopPairPage(params: {
       <script>
         const sessionId = ${JSON.stringify(params.sessionId)};
         const phoneSecret = ${JSON.stringify(params.phoneSecret)};
+        const loginHref = ${JSON.stringify(loginHref)};
         const statusNode = document.getElementById("status");
+        const openAuthBtn = document.getElementById("open-spotify-auth");
         const cbInput = document.getElementById("callback-url");
         const cbBtn = document.getElementById("submit-callback");
         const jsonInput = document.getElementById("portable-json");
         const jsonBtn = document.getElementById("submit-portable");
+
+        openAuthBtn.addEventListener("click", () => {
+          const popup = window.open(loginHref, "_blank", "noopener");
+          if (!popup) {
+            window.location.href = loginHref;
+          }
+        });
 
         function setStatus(message, failed = false) {
           statusNode.textContent = message;

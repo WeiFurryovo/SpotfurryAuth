@@ -258,10 +258,13 @@ export class PairingSessionObject {
     if (!record.codeChallenge) {
       return jsonResponse({ error: "Missing PKCE challenge" }, 400);
     }
+    const existingHashes = record.oauth?.stateHashes ?? (record.oauth?.stateHash ? [record.oauth.stateHash] : []);
+    const stateHashes = [...existingHashes.filter((h) => h !== stateHash), stateHash].slice(-5);
     this.save({
       ...record,
       oauth: {
         stateHash,
+        stateHashes,
         clientId: SPOTIFY_DESKTOP_CLIENT_ID,
         redirectUri: SPOTIFY_DESKTOP_REDIRECT_URI
       }
@@ -301,7 +304,8 @@ export class PairingSessionObject {
           return jsonResponse({ error: "Callback state does not match this pairing session" }, 403);
         }
         const stateDigest = await sha256Hex(parsedState.stateSecret);
-        if (!hashesMatch(stateDigest, record.oauth.stateHash)) {
+        const validHashes = record.oauth.stateHashes ?? [record.oauth.stateHash];
+        if (!validHashes.some((expected) => hashesMatch(stateDigest, expected))) {
           return jsonResponse({ error: "Callback state mismatch; please retry from the latest login button" }, 403);
         }
       }

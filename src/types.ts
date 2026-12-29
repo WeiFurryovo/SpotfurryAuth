@@ -44,7 +44,11 @@ export interface PairingSessionRecord {
   createdAt: number;
   expiresAt: number;
   musicUserToken?: string;
-  oauth?: SpotifyClient & { stateHash: string; exchanging?: boolean };
+  oauth?: SpotifyClient & {
+    stateHash: string;
+    stateHashes?: string[];
+    exchanging?: boolean;
+  };
   authorizedPayload?:
     | SpotifyAuthorizedPayload
     | (SpotifyClient & { authorizationCode: string })
